@@ -1,0 +1,221 @@
+// machin-noise — the Noise Protocol Framework (XX handshake) in machin (MFL).
+//
+// Implements Noise_XX_25519_AESGCM_SHA256 — the exact pattern WhatsApp wraps its
+// connection in — entirely on machin's bytes + crypto builtins (x25519, aes_gcm,
+// hkdf, sha256). No new builtins; binary state lives in a `bytes`-typed struct.
+//
+//   machin-noise            run the loopback self-test (initiator <-> responder)
+//
+// The self-test runs both ends in-process and proves they complete the 3-message
+// XX handshake, derive identical transport keys, learn each other's static keys,
+// and can exchange AES-GCM messages in both directions.
+
+// ---- small helpers (machin has no bitwise ops; use * / % on powers of two) ----
+
+func pow2(n) (p) { p = 1  i := 0  for i < n { p = p * 2  i = i + 1 } }
+func hexd(d) (c) { c = charat("0123456789abcdef", d) }
+func b1(nn) (out) { out = from_hex(hexd(nn / 16) + hexd(nn % 16)) }
+
+func zeros(n) (z) {
+    z = bytes("")
+    i := 0
+    for i < n { z = bytes_concat(z, b1(0))  i = i + 1 }
+}
+
+// Noise AES-GCM nonce: 4 zero bytes ++ 8-byte big-endian counter (12 bytes).
+func noise_nonce(n) (iv) {
+    iv = zeros(4)
+    i := 7
+    for i >= 0 {
+        iv = bytes_concat(iv, b1((n / pow2(8 * i)) % 256))
+        i = i - 1
+    }
+}
+
+// ---- handshake state ----
+
+type HS struct {
+    ck bytes        // chaining key
+    h  bytes        // handshake hash
+    k  bytes        // cipher key ("" until the first MixKey)
+    n  int          // cipher nonce
+    haskey bool
+    e_priv bytes
+    e_pub  bytes
+    s_priv bytes
+    s_pub  bytes
+    re bytes        // remote ephemeral
+    rs bytes        // remote static (learned during the handshake)
+    initiator bool
+}
+
+// ---- SymmetricState operations ----
+
+func sym_mix_hash(hs, data) (out) {
+    out = hs
+    out.h = sha256_bytes(bytes_concat(hs.h, data))
+}
+
+func sym_mix_key(hs, ikm) (out) {
+    out = hs
+    okm := hkdf_sha256(ikm, hs.ck, bytes(""), 64)
+    out.ck = bytes_sub(okm, 0, 32)
+    out.k = bytes_sub(okm, 32, 64)
+    out.n = 0
+    out.haskey = true
+}
+
+func sym_encrypt_and_hash(hs, pt) (out, ct) {
+    out = hs
+    if hs.haskey {
+        ct = aes_gcm_encrypt(hs.k, noise_nonce(hs.n), pt, hs.h)
+        out.n = hs.n + 1
+    } else {
+        ct = pt
+    }
+    out = sym_mix_hash(out, ct)
+}
+
+func sym_decrypt_and_hash(hs, ct) (out, pt) {
+    out = hs
+    if hs.haskey {
+        pt = aes_gcm_decrypt(hs.k, noise_nonce(hs.n), ct, hs.h)
+        out.n = hs.n + 1
+    } else {
+        pt = ct
+    }
+    out = sym_mix_hash(out, ct)
+}
+
+// InitializeSymmetric("Noise_XX_25519_AESGCM_SHA256") then MixHash(empty prologue)
+func noise_init(initiator, s_priv, s_pub) (hs) {
+    name := bytes("Noise_XX_25519_AESGCM_SHA256")   // 28 bytes <= 32 -> pad with zeros
+    h := bytes_concat(name, zeros(32 - len(name)))
+    hs = HS{ck: h, h: h, k: bytes(""), n: 0, haskey: false, initiator: initiator, s_priv: s_priv, s_pub: s_pub}
+    hs = sym_mix_hash(hs, bytes(""))
+}
+
+// X25519 DH shortcut
+func dh(priv, pub) (s) { s = x25519_shared(priv, pub) }
+
+// ---- XX handshake messages ----
+
+// msg1, initiator: -> e
+func hs_write_e(hs) (out, msg) {
+    out = hs
+    out.e_priv = rand_bytes(32)
+    out.e_pub = x25519_pub(out.e_priv)
+    out = sym_mix_hash(out, out.e_pub)
+    o2, ct := sym_encrypt_and_hash(out, bytes(""))
+    out = o2
+    msg = bytes_concat(out.e_pub, ct)
+}
+
+// msg1, responder reads: -> e
+func hs_read_e(hs, msg) (out) {
+    out = hs
+    out.re = bytes_sub(msg, 0, 32)
+    out = sym_mix_hash(out, out.re)
+    o2, _ := sym_decrypt_and_hash(out, bytes_sub(msg, 32, len(msg)))
+    out = o2
+}
+
+// msg2, responder: <- e, ee, s, es
+func hs_write_e_ee_s_es(hs) (out, msg) {
+    out = hs
+    out.e_priv = rand_bytes(32)
+    out.e_pub = x25519_pub(out.e_priv)
+    out = sym_mix_hash(out, out.e_pub)
+    out = sym_mix_key(out, dh(out.e_priv, out.re))          // ee
+    o2, sct := sym_encrypt_and_hash(out, out.s_pub)         // s
+    out = o2
+    out = sym_mix_key(out, dh(out.s_priv, out.re))          // es (responder: local static, remote ephemeral)
+    o3, pct := sym_encrypt_and_hash(out, bytes(""))
+    out = o3
+    msg = bytes_concat(out.e_pub, bytes_concat(sct, pct))
+}
+
+// msg2, initiator reads: <- e, ee, s, es
+func hs_read_e_ee_s_es(hs, msg) (out) {
+    out = hs
+    out.re = bytes_sub(msg, 0, 32)
+    out = sym_mix_hash(out, out.re)
+    out = sym_mix_key(out, dh(out.e_priv, out.re))          // ee
+    o2, rs := sym_decrypt_and_hash(out, bytes_sub(msg, 32, 80))   // s: 32 + 16 tag
+    out = o2
+    out.rs = rs
+    out = sym_mix_key(out, dh(out.e_priv, out.rs))          // es (initiator: local ephemeral, remote static)
+    o3, _ := sym_decrypt_and_hash(out, bytes_sub(msg, 80, len(msg)))
+    out = o3
+}
+
+// msg3, initiator: -> s, se
+func hs_write_s_se(hs) (out, msg) {
+    out = hs
+    o2, sct := sym_encrypt_and_hash(out, out.s_pub)         // s
+    out = o2
+    out = sym_mix_key(out, dh(out.s_priv, out.re))          // se (initiator: local static, remote ephemeral)
+    o3, pct := sym_encrypt_and_hash(out, bytes(""))
+    out = o3
+    msg = bytes_concat(sct, pct)
+}
+
+// msg3, responder reads: -> s, se
+func hs_read_s_se(hs, msg) (out) {
+    out = hs
+    o2, rs := sym_decrypt_and_hash(out, bytes_sub(msg, 0, 48))   // s: 32 + 16 tag
+    out = o2
+    out.rs = rs
+    out = sym_mix_key(out, dh(out.e_priv, out.rs))          // se (responder: local ephemeral, remote static)
+    o3, _ := sym_decrypt_and_hash(out, bytes_sub(msg, 48, len(msg)))
+    out = o3
+}
+
+// Split() -> the two transport keys (k1 = initiator->responder, k2 = responder->initiator)
+func hs_split(hs) (k1, k2) {
+    okm := hkdf_sha256(bytes(""), hs.ck, bytes(""), 64)
+    k1 = bytes_sub(okm, 0, 32)
+    k2 = bytes_sub(okm, 32, 64)
+}
+
+func yn(label, ok) { print(label)  println(ok) }
+
+func main() {
+    println("machin-noise: Noise_XX_25519_AESGCM_SHA256 loopback self-test")
+    println("")
+
+    is_priv := rand_bytes(32)
+    is_pub := x25519_pub(is_priv)
+    rs_priv := rand_bytes(32)
+    rs_pub := x25519_pub(rs_priv)
+
+    initt := noise_init(true, is_priv, is_pub)
+    respt := noise_init(false, rs_priv, rs_pub)
+
+    // -> e
+    initt, m1 := hs_write_e(initt)
+    respt = hs_read_e(respt, m1)
+    // <- e, ee, s, es
+    respt, m2 := hs_write_e_ee_s_es(respt)
+    initt = hs_read_e_ee_s_es(initt, m2)
+    // -> s, se
+    initt, m3 := hs_write_s_se(initt)
+    respt = hs_read_s_se(respt, m3)
+
+    yn("handshake hashes agree:        ", to_hex(initt.h) == to_hex(respt.h))
+    yn("initiator learned resp static: ", to_hex(initt.rs) == to_hex(rs_pub))
+    yn("responder learned init static: ", to_hex(respt.rs) == to_hex(is_pub))
+
+    ik1, ik2 := hs_split(initt)
+    rk1, rk2 := hs_split(respt)
+    yn("transport keys agree:          ", to_hex(ik1) == to_hex(rk1) && to_hex(ik2) == to_hex(rk2))
+
+    // transport messages both directions (Noise: empty AD, per-direction key + counter)
+    ct := aes_gcm_encrypt(ik1, noise_nonce(0), bytes("ping from initiator"), bytes(""))
+    yn("initiator -> responder:        ", bytes_str(aes_gcm_decrypt(rk1, noise_nonce(0), ct, bytes(""))) == "ping from initiator")
+    ct2 := aes_gcm_encrypt(rk2, noise_nonce(0), bytes("pong from responder"), bytes(""))
+    yn("responder -> initiator:        ", bytes_str(aes_gcm_decrypt(ik2, noise_nonce(0), ct2, bytes(""))) == "pong from responder")
+
+    println("")
+    println("handshake hash: " + to_hex(initt.h))
+}
