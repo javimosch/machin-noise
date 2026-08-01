@@ -10,16 +10,15 @@
 // XX handshake, derive identical transport keys, learn each other's static keys,
 // and can exchange AES-GCM messages in both directions.
 
-// ---- small helpers (machin has no bitwise ops; use * / % on powers of two) ----
+// ---- small helpers (nibble/byte formatting) ----
 
-func pow2(n) (p) { p = 1  i := 0  for i < n { p = p * 2  i = i + 1 } }
 func hexd(d) (c) { c = charat("0123456789abcdef", d) }
-func b1(nn) (out) { out = from_hex(hexd(nn / 16) + hexd(nn % 16)) }
+func byte_to_hex(b) (out) { out = from_hex(hexd(b >> 4 & 0x0f) + hexd(b & 0x0f)) }
 
 func zeros(n) (z) {
     z = bytes("")
     i := 0
-    for i < n { z = bytes_concat(z, b1(0))  i = i + 1 }
+    for i < n { z = bytes_concat(z, byte_to_hex(0))  i = i + 1 }
 }
 
 // Noise AES-GCM nonce: 4 zero bytes ++ 8-byte big-endian counter (12 bytes).
@@ -27,7 +26,7 @@ func noise_nonce(n) (iv) {
     iv = zeros(4)
     i := 7
     for i >= 0 {
-        iv = bytes_concat(iv, b1((n / pow2(8 * i)) % 256))
+        iv = bytes_concat(iv, byte_to_hex((n >> (8 * i)) & 0xff))
         i = i - 1
     }
 }
