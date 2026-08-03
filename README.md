@@ -15,7 +15,7 @@ The full Noise `CipherState` / `SymmetricState` / `HandshakeState` machinery (Mi
 
 ## Build & run
 
-Needs the [machin](https://github.com/javimosch/machin) compiler (v0.37.0+) on `PATH` and a C compiler.
+Needs the [machin](https://github.com/javimosch/machin) compiler (v0.40.0+) on `PATH` and a C compiler.
 
 ```bash
 ./build.sh          # → ./machin-noise
